@@ -22,7 +22,29 @@ if (Test-Path $releaseDir) {
 
 New-Item -ItemType Directory -Path $releaseDir | Out-Null
 
-pyinstaller --noconfirm --clean --name FRIDAY --onefile main.py
+$excludedModules = @(
+    "cv2",
+    "librosa",
+    "matplotlib",
+    "numba",
+    "pandas",
+    "pytest",
+    "scipy",
+    "sklearn",
+    "tensorflow",
+    "torch",
+    "torchaudio",
+    "torchvision",
+    "transformers"
+)
+
+$excludeArgs = @()
+foreach ($module in $excludedModules) {
+    $excludeArgs += "--exclude-module"
+    $excludeArgs += $module
+}
+
+pyinstaller --noconfirm --clean --name FRIDAY --onefile @excludeArgs main.py
 
 if (-not (Test-Path (Join-Path $distDir "FRIDAY.exe"))) {
     throw "Build failed: dist\\FRIDAY.exe was not created."

@@ -41,7 +41,7 @@ def extract_json_object(text: str) -> dict[str, Any]:
 
 
 def safe_resolve_path(user_path: str) -> Path:
-    raw_path = Path(user_path.strip().strip("\"'"))
+    raw_path = Path(_normalize_spoken_path(user_path))
     resolved = raw_path.expanduser()
     if not resolved.is_absolute():
         resolved = (Path.cwd() / resolved).resolve()
@@ -56,6 +56,31 @@ def safe_resolve_path(user_path: str) -> Path:
         allowed = ", ".join(str(root) for root in allowed_roots)
         raise PermissionError(f"Path '{resolved}' is outside allowed roots: {allowed}")
     return resolved
+
+
+def _normalize_spoken_path(user_path: str) -> str:
+    text = normalize_whitespace(user_path.strip().strip("\"'"))
+    lowered = text.lower()
+    replacements = {
+        " dot ": ".",
+        " slash ": "/",
+        " backslash ": "\\",
+        " underscore ": "_",
+        " dash ": "-",
+        " hyphen ": "-",
+    }
+    for old, new in replacements.items():
+        lowered = lowered.replace(old, new)
+
+    location_prefixes = {
+        "desktop ": str(Path.home() / "Desktop" / lowered.removeprefix("desktop ")),
+        "documents ": str(Path.home() / "Documents" / lowered.removeprefix("documents ")),
+        "downloads ": str(Path.home() / "Downloads" / lowered.removeprefix("downloads ")),
+    }
+    for prefix, path_value in location_prefixes.items():
+        if lowered.startswith(prefix):
+            return path_value
+    return lowered
 
 
 def summarize_bytes(num_bytes: int) -> str:

@@ -20,6 +20,13 @@ class MicrophoneCandidate:
     name: str
 
 
+@dataclass(frozen=True)
+class ListenerState:
+    status: str
+    message: str | None = None
+    retry_after_seconds: int = 0
+
+
 class VoiceListener:
     def __init__(self, groq_client: GroqClient | None = None) -> None:
         self.recognizer = sr.Recognizer()
@@ -30,14 +37,29 @@ class VoiceListener:
         self.groq_client = groq_client
         self._broken_device_indexes: set[int | None] = set()
         self._device_candidates = self._filter_usable_candidates(self._build_device_candidates())
+        self.last_state = ListenerState(status="idle")
         logger.info(
             "Voice listener initialized with device candidates: %s",
             [candidate.name for candidate in self._device_candidates],
         )
 
     def listen(self) -> Optional[str]:
+        self.last_state = ListenerState(status="listening")
+        if self._is_transcription_cooling_down():
+            remaining = self._rate_limit_remaining_seconds()
+            self.last_state = ListenerState(
+                status="rate_limited",
+                message=f"Groq is temporarily rate limited. Try again in about {remaining} seconds.",
+                retry_after_seconds=remaining,
+            )
+            logger.info(
+                "Skipping microphone capture while transcription backend cools down for about %s seconds.",
+                remaining,
+            )
+            return None
+
         last_exception: Exception | None = None
-        attempts = settings.listener_retries + 1
+        attempts = max(3, settings.listener_retries + 1)
 
         for attempt in range(attempts):
             candidate = self._device_candidates[min(attempt, len(self._device_candidates) - 1)]
@@ -62,9 +84,10 @@ class VoiceListener:
                         "Ambient noise calibrated. Energy threshold=%s",
                         round(self.recognizer.energy_threshold, 2),
                     )
-                    audio = self.recognizer.record(
+                    audio = self.recognizer.listen(
                         source,
-                        duration=settings.phrase_time_limit,
+                        timeout=settings.listen_timeout,
+                        phrase_time_limit=settings.phrase_time_limit,
                     )
                 finally:
                     self._close_microphone(source)
@@ -86,35 +109,87 @@ class VoiceListener:
                     )
                     continue
                 self._promote_candidate(candidate)
-                text = self._recognize(audio)
+                text = self._recognize(audio, candidate)
                 if text:
+                    self.last_state = ListenerState(status="ok")
                     logger.info("Recognized speech: %s", text)
                     return text
             except sr.UnknownValueError as exc:
                 last_exception = exc
+                self.last_state = ListenerState(status="unknown_value", message=str(exc))
                 logger.warning("Speech was detected on device=%s but could not be understood.", candidate.name)
+            except sr.WaitTimeoutError as exc:
+                last_exception = exc
+                self.last_state = ListenerState(status="timeout", message=str(exc))
+                logger.info(
+                    "Listening timed out on device=%s after %ss.",
+                    candidate.name,
+                    settings.listen_timeout,
+                )
+                break
             except RuntimeError as exc:
                 last_exception = exc
-                logger.warning(
-                    "Transcription failed on device=%s but microphone remains active: %s",
-                    candidate.name,
-                    exc,
-                )
+                if self._is_rate_limit_error(exc):
+                    remaining = self._rate_limit_remaining_seconds()
+                    self.last_state = ListenerState(
+                        status="rate_limited",
+                        message=str(exc),
+                        retry_after_seconds=remaining,
+                    )
+                    logger.warning(
+                        "Speech captured on device=%s but transcription backend is cooling down for about %s seconds.",
+                        candidate.name,
+                        remaining,
+                    )
+                    return None
+                self.last_state = ListenerState(status="transcription_failed", message=str(exc))
+                logger.warning("Transcription failed on device=%s: %s", candidate.name, exc)
+                break
             except OSError as exc:
                 last_exception = exc
+                self.last_state = ListenerState(status="microphone_error", message=str(exc))
                 logger.exception("Microphone access failed for device=%s.", candidate.name)
                 self._mark_broken(candidate)
             except Exception as exc:
                 last_exception = exc
+                self.last_state = ListenerState(status="error", message=str(exc))
                 logger.exception("Unexpected voice listener failure on device=%s.", candidate.name)
                 self._mark_broken(candidate)
 
         if last_exception:
             logger.error("Voice capture failed after retries: %s", last_exception)
+        if self.last_state.status == "listening":
+            self.last_state = ListenerState(status="no_input", message=str(last_exception) if last_exception else None)
         return None
 
-    def _recognize(self, audio: sr.AudioData) -> Optional[str]:
-        if settings.recognition_engine == "groq":
+    def _recognize(self, audio: sr.AudioData, candidate: MicrophoneCandidate) -> Optional[str]:
+        primary_engine = settings.recognition_engine
+        try:
+            return self._recognize_with_engine(audio, primary_engine)
+        except RuntimeError as exc:
+            fallback_engine = settings.fallback_recognition_engine
+            if self._should_try_fallback(primary_engine, fallback_engine, exc):
+                try:
+                    text = self._recognize_with_engine(audio, fallback_engine or "")
+                    if text:
+                        logger.warning(
+                            "Recovered transcription using fallback engine=%s after %s on device=%s.",
+                            fallback_engine,
+                            exc,
+                            candidate.name,
+                        )
+                        return text
+                except Exception as fallback_exc:
+                    logger.warning(
+                        "Fallback transcription failed on device=%s engine=%s: %s",
+                        candidate.name,
+                        fallback_engine,
+                        fallback_exc,
+                    )
+            raise
+
+    def _recognize_with_engine(self, audio: sr.AudioData, engine: str) -> Optional[str]:
+        if engine == "groq":
             if self.groq_client is None:
                 raise ValueError("Groq client is required when RECOGNITION_ENGINE=groq.")
             wav_bytes = audio.get_wav_data(convert_rate=16000, convert_width=2)
@@ -127,9 +202,9 @@ class VoiceListener:
                     "play youtube, system info, set volume, create file, read file, delete file."
                 ),
             )
-        if settings.recognition_engine == "google":
+        if engine == "google":
             return self.recognizer.recognize_google(audio)
-        raise ValueError(f"Unsupported recognition engine: {settings.recognition_engine}")
+        raise ValueError(f"Unsupported recognition engine: {engine}")
 
     def _build_device_candidates(self) -> list[MicrophoneCandidate]:
         try:
@@ -271,3 +346,29 @@ class VoiceListener:
 
         scored.sort(key=lambda item: (-item[0], item[1]))
         return [(index, name) for _, index, name in scored]
+
+    def _should_try_fallback(
+        self,
+        primary_engine: str,
+        fallback_engine: str | None,
+        exc: RuntimeError,
+    ) -> bool:
+        if primary_engine == fallback_engine or not fallback_engine:
+            return False
+        if primary_engine != "groq":
+            return False
+        return self._is_rate_limit_error(exc) or "transcription" in str(exc).lower()
+
+    def _is_rate_limit_error(self, exc: RuntimeError) -> bool:
+        return "rate limited" in str(exc).lower()
+
+    def _is_transcription_cooling_down(self) -> bool:
+        if not self.groq_client or not self.groq_client.is_rate_limited():
+            return False
+        fallback_engine = settings.fallback_recognition_engine
+        return not fallback_engine or fallback_engine == settings.recognition_engine
+
+    def _rate_limit_remaining_seconds(self) -> int:
+        if self.groq_client is None or not self.groq_client.is_rate_limited():
+            return 0
+        return self.groq_client.rate_limit_remaining_seconds()

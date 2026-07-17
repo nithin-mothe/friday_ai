@@ -33,3 +33,24 @@ class SystemMonitor:
         )
         logger.info("System information collected successfully.")
         return {"message": message}
+
+    def get_top_ram_app(self) -> dict[str, str]:
+        try:
+            top_process = None
+            top_memory = 0
+            for process in psutil.process_iter(["name", "memory_info"]):
+                try:
+                    memory_info = process.info.get("memory_info")
+                    memory = int(memory_info.rss) if memory_info else 0
+                    if memory > top_memory and process.info.get("name"):
+                        top_process = process
+                        top_memory = memory
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            if top_process is None:
+                return {"message": "I could not determine which app is using the most RAM."}
+            name = top_process.info.get("name") or "Unknown"
+            return {"message": f"{name} is currently using the most RAM at {summarize_bytes(top_memory)}."}
+        except Exception as exc:
+            logger.exception("Failed to determine top RAM app.")
+            return {"error": f"Failed to inspect memory usage: {exc}"}

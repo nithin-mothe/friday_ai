@@ -11,6 +11,8 @@ from config.constants import (
     DEFAULT_AMBIENT_NOISE_DURATION,
     DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_ENERGY_THRESHOLD,
+    DEFAULT_ENABLE_DASHBOARD,
+    DEFAULT_FALLBACK_RECOGNITION_ENGINE,
     DEFAULT_GROQ_MODEL,
     DEFAULT_GROQ_TRANSCRIPTION_MODEL,
     DEFAULT_LISTENER_RETRIES,
@@ -22,6 +24,7 @@ from config.constants import (
     DEFAULT_PAUSE_THRESHOLD,
     DEFAULT_PERSONALITY_MODE,
     DEFAULT_PHRASE_TIME_LIMIT,
+    DEFAULT_RATE_LIMIT_POLL_SECONDS,
     DEFAULT_RECOGNITION_ENGINE,
     DEFAULT_ALLOW_DIRECT_COMMANDS,
     DEFAULT_WAKE_FOLLOW_UP_SECONDS,
@@ -37,7 +40,7 @@ _ENV_CANDIDATES = (
 )
 for env_path in _ENV_CANDIDATES:
     if env_path.exists():
-        load_dotenv(env_path, override=False)
+        load_dotenv(env_path, override=True)
 
 
 def _as_bool(value: str | None, default: bool) -> bool:
@@ -87,6 +90,9 @@ class Settings:
     recognition_engine: str = os.getenv(
         "RECOGNITION_ENGINE", DEFAULT_RECOGNITION_ENGINE
     )
+    fallback_recognition_engine: str | None = _as_optional_str(
+        os.getenv("FALLBACK_RECOGNITION_ENGINE", DEFAULT_FALLBACK_RECOGNITION_ENGINE)
+    )
     ambient_noise_duration: float = float(
         os.getenv("AMBIENT_NOISE_DURATION", str(DEFAULT_AMBIENT_NOISE_DURATION))
     )
@@ -117,6 +123,10 @@ class Settings:
     safe_file_roots: tuple[Path, ...] = SAFE_FILE_ROOTS
     request_timeout: int = int(os.getenv("GROQ_REQUEST_TIMEOUT", "30"))
     max_file_read_chars: int = int(os.getenv("MAX_FILE_READ_CHARS", "8000"))
+    rate_limit_poll_seconds: int = int(
+        os.getenv("RATE_LIMIT_POLL_SECONDS", str(DEFAULT_RATE_LIMIT_POLL_SECONDS))
+    )
+    enable_dashboard: bool = _as_bool(os.getenv("ENABLE_DASHBOARD"), DEFAULT_ENABLE_DASHBOARD)
 
     def ensure_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

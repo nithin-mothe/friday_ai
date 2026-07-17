@@ -8,3 +8,5 @@ psutil>=6.0.0
 screen-brightness-control>=0.23.0
 pycaw>=20240210
 comtypes>=1.4.8
+pyautogui>=0.9.54
+pywhatkit>=5.4
